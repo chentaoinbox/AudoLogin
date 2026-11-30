@@ -31,19 +31,21 @@ WINDOW_TITLE = "上海大学校园网自动登录"
 SW_RESTORE = 9
 
 # 内部版本号（显示在程序标题下方）
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.3.0"
 VERSION_INFO_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'version_info.txt')
 
-# 网络连通性检测：任意一个站点 ping 不通就执行认证
+# 网络检测默认参数（可在界面“配置…”或 config/config.json 中覆盖）
 PING_HOSTS = ['www.baidu.com', 'cn.bing.com', 'www.bilibili.com', 'www.apple.com']
 PING_COUNT = 1              # 每个站点 ping 次数
 PING_TIMEOUT_MS = 1000      # 单次 ping 等待毫秒数
 PING_TOTAL_TIMEOUT = 5      # 单个站点整体超时（秒）
+CHECK_INTERVAL_SECONDS = 60  # 检测轮询间隔（秒）
 PING_CREATION_FLAGS = 0x08000000 if sys.platform == 'win32' else 0   # CREATE_NO_WINDOW
 RE_PING_REPLY = re.compile(r'TTL[=:]', re.IGNORECASE)   # ping 收到回复的标志
 
-# 自动检测（ping）轮询间隔：ping 不通时每分钟重试一次
-CHECK_INTERVAL_SECONDS = 60
+# config.json 中的网络检测字段
+NET_KEYS = ('ping_hosts', 'ping_count', 'ping_timeout_ms', 'ping_total_timeout', 'check_interval')
+EXAMPLE_CONFIG_NAME = 'config.example.json'
 
 # 日志清理周期：可配置 day / week
 LOG_CLEAN_LAST_KEY = 'log_clean_last'
@@ -99,6 +101,15 @@ class LoginGUI:
         self.check_running = False
         self.auto_check_enabled = True
         self._auto_thread = None
+        # 网络检测参数（load_config 时会从配置覆盖）
+        self.net = {
+            'ping_hosts': list(PING_HOSTS),
+            'ping_count': PING_COUNT,
+            'ping_timeout_ms': PING_TIMEOUT_MS,
+            'ping_total_timeout': PING_TOTAL_TIMEOUT,
+            'check_interval': CHECK_INTERVAL_SECONDS,
+        }
+        self.config_window = None
         # 日志定期清理
         self.log_clean_id = None
         self.version = _read_version_info()
@@ -192,8 +203,12 @@ class LoginGUI:
         # 登录按钮
         self.login_btn = ttk.Button(main_frame, text="登 录", command=self.start_login, width=20)
         self.login_btn.pack(pady=15)
-        self.reload_btn = ttk.Button(main_frame, text="重载配置", command=self.reload_config, width=20)
-        self.reload_btn.pack(pady=(0, 10))
+        btn_row = ttk.Frame(main_frame)
+        btn_row.pack(pady=(0, 10))
+        self.config_btn = ttk.Button(btn_row, text="配置...", command=self.open_config_window, width=9)
+        self.config_btn.pack(side='left', padx=(0, 6))
+        self.reload_btn = ttk.Button(btn_row, text="重载配置", command=self.reload_config, width=9)
+        self.reload_btn.pack(side='left')
 
         # 状态栏
         self.status_var = tk.StringVar()
@@ -464,6 +479,14 @@ class LoginGUI:
         self.auto_check_var.set(bool(config.get('auto_check', True)))
         self.log_cycle_var.set('每周' if config.get('log_clean_cycle') == 'week' else '每日')
         self.auto_check_enabled = self.auto_check_var.get()
+        # 网络检测参数（缺省时用内置默认值）
+        self.net = {
+            'ping_hosts': self._parse_hosts(config.get('ping_hosts')) or list(PING_HOSTS),
+            'ping_count': self._parse_int(config.get('ping_count'), PING_COUNT, 1, 10),
+            'ping_timeout_ms': self._parse_int(config.get('ping_timeout_ms'), PING_TIMEOUT_MS, 100, 10000),
+            'ping_total_timeout': self._parse_int(config.get('ping_total_timeout'), PING_TOTAL_TIMEOUT, 1, 60),
+            'check_interval': self._parse_int(config.get('check_interval'), CHECK_INTERVAL_SECONDS, 5, 86400),
+        }
 
     def save_config(self):
         config = self._load_config_dict()
@@ -474,6 +497,7 @@ class LoginGUI:
             'auto_check': self.auto_check_var.get(),
             'log_clean_cycle': 'week' if self.log_cycle_var.get() == '每周' else 'day',
         })
+        config.update(self.net)
         if self.remember_var.get() and config['username'] and self.password_entry.get():
             config['password'] = base64.b64encode(self.password_entry.get().encode()).decode()
         else:
@@ -483,6 +507,145 @@ class LoginGUI:
                 json.dump(config, f, ensure_ascii=False, indent=2)
         except:
             pass
+
+    @staticmethod
+    def _parse_hosts(value):
+        """把配置里的站点列表（列表或逗号/换行分隔的字符串）解析成主机名列表"""
+        if value is None:
+            return []
+        if isinstance(value, str):
+            parts = re.split(r'[,，;；\s]+', value)
+        elif isinstance(value, (list, tuple)):
+            parts = [str(v) for v in value]
+        else:
+            return []
+        hosts = []
+        for item in parts:
+            item = item.strip().strip('/')
+            if not item:
+                continue
+            # 去掉 http(s):// 前缀
+            if '://' in item:
+                item = item.split('://', 1)[1]
+            item = item.split('/', 1)[0]
+            if item and item not in hosts:
+                hosts.append(item)
+        return hosts
+
+    @staticmethod
+    def _parse_int(value, default, low, high):
+        try:
+            n = int(float(value))
+        except Exception:
+            return default
+        return max(low, min(high, n))
+
+    def _default_config(self):
+        return {
+            'username': '',
+            'password': '',
+            'remember': False,
+            'auto_check': True,
+            'log_clean_cycle': 'day',
+            'ping_hosts': list(PING_HOSTS),
+            'ping_count': PING_COUNT,
+            'ping_timeout_ms': PING_TIMEOUT_MS,
+            'ping_total_timeout': PING_TOTAL_TIMEOUT,
+            'check_interval': CHECK_INTERVAL_SECONDS,
+        }
+
+    def write_example_config(self):
+        """在 config 目录写一份带注释说明的示例配置，方便手工编辑"""
+        try:
+            self.ensure_dirs()
+            path = os.path.join(self.config_dir, EXAMPLE_CONFIG_NAME)
+            example = self._default_config()
+            example.update({
+                '_说明': '网络检测相关配置说明',
+                '_ping_hosts': '监测站点列表，任一站点 ping 不通就执行登录（可增删）',
+                '_ping_count': '每个站点 ping 的次数（1-10）',
+                '_ping_timeout_ms': '单次 ping 等待毫秒数（100-10000）',
+                '_ping_total_timeout': '单个站点整体超时秒数（1-60）',
+                '_check_interval': '检测间隔秒数（>=5），默认 60 即每分钟检测一次',
+                '_log_clean_cycle': '日志清理周期：day 每日 / week 每周',
+                '_auto_check': '是否启用自动检测（false 则只在手动点击时登录）',
+            })
+            with open(path, 'w', encoding='utf-8') as f:
+                json.dump(example, f, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
+
+    def open_config_window(self):
+        """弹窗编辑网络检测参数，保存后立即生效"""
+        if self.config_window is not None:
+            try:
+                self.config_window.lift()
+                return
+            except tk.TclError:
+                self.config_window = None
+        win = tk.Toplevel(self.root)
+        self.config_window = win
+        win.title("网络检测配置")
+        win.configure(bg='white')
+        win.resizable(False, False)
+        win.transient(self.root)
+        win.grab_set()
+
+        frame = ttk.Frame(win, style='TFrame')
+        frame.pack(padx=18, pady=14, fill='both')
+
+        ttk.Label(frame, text="监测站点（每行一个，任一不通则登录）:").grid(row=0, column=0, sticky='w')
+        hosts_text = tk.Text(frame, width=40, height=5, font=('Consolas', 9))
+        hosts_text.grid(row=1, column=0, sticky='we', pady=(2, 10))
+        hosts_text.insert('1.0', '\n'.join(self.net.get('ping_hosts') or PING_HOSTS))
+
+        vars_map = {}
+
+        def add_row(row, label, key, hint):
+            ttk.Label(frame, text=label).grid(row=row, column=0, sticky='w', pady=2)
+            v = tk.StringVar(value=str(self.net.get(key)))
+            e = ttk.Entry(frame, textvariable=v, width=10)
+            e.grid(row=row, column=0, sticky='e', pady=2)
+            ttk.Label(frame, text=hint, foreground='#888888').grid(row=row, column=1, sticky='w', padx=(8, 0))
+            vars_map[key] = v
+
+        add_row(2, "每个站点 ping 次数：", 'ping_count', '1-10')
+        add_row(3, "单次 ping 超时（毫秒）：", 'ping_timeout_ms', '100-10000')
+        add_row(4, "单站点总超时（秒）：", 'ping_total_timeout', '1-60')
+        add_row(5, "检测间隔（秒）：", 'check_interval', '≥5，默认 60')
+
+        result = {'saved': False}
+
+        def do_save():
+            hosts = self._parse_hosts(hosts_text.get('1.0', 'end'))
+            if not hosts:
+                self.update_status("监测站点不能为空", False)
+                return
+            self.net = {
+                'ping_hosts': hosts,
+                'ping_count': self._parse_int(vars_map['ping_count'].get(), PING_COUNT, 1, 10),
+                'ping_timeout_ms': self._parse_int(vars_map['ping_timeout_ms'].get(), PING_TIMEOUT_MS, 100, 10000),
+                'ping_total_timeout': self._parse_int(vars_map['ping_total_timeout'].get(), PING_TOTAL_TIMEOUT, 1, 60),
+                'check_interval': self._parse_int(vars_map['check_interval'].get(), CHECK_INTERVAL_SECONDS, 5, 86400),
+            }
+            self.save_config()
+            self.write_example_config()
+            result['saved'] = True
+            win.destroy()
+            if self.auto_check_enabled:
+                self.schedule_check(delay_ms=500)
+            self.update_status(
+                f"配置已保存：{len(hosts)} 个站点，每 {self.net['check_interval']} 秒检测一次", True)
+
+        def do_cancel():
+            win.destroy()
+
+        btns = ttk.Frame(frame)
+        btns.grid(row=6, column=0, columnspan=2, pady=(12, 0))
+        ttk.Button(btns, text="保存", command=do_save, width=10).pack(side='left', padx=6)
+        ttk.Button(btns, text="取消", command=do_cancel, width=10).pack(side='left', padx=6)
+
+        win.protocol("WM_DELETE_WINDOW", do_cancel)
 
     def _load_config_dict(self):
         if os.path.exists(self.config_file):
@@ -531,12 +694,12 @@ class LoginGUI:
     # ---------------- 网络检测（ping）驱动的自动登录 ----------------
 
     def schedule_check(self, delay_ms=None):
-        """安排下一次网络检测：默认 60 秒后（即“ping 不通时每分钟尝试一次登录”）"""
+        """安排下一次网络检测：默认为配置的检测间隔（秒）"""
         if self.session_end:
             return
         self.cancel_schedule()
         if delay_ms is None:
-            delay_ms = CHECK_INTERVAL_SECONDS * 1000
+            delay_ms = int(self.net.get('check_interval', CHECK_INTERVAL_SECONDS)) * 1000
         next_time = datetime.datetime.now() + datetime.timedelta(milliseconds=delay_ms)
         self.next_run_label.config(text=f"下次检测: {next_time.strftime('%H:%M:%S')}")
         self.check_id = self.root.after(delay_ms, self._check_callback)
@@ -588,26 +751,28 @@ class LoginGUI:
         """逐个 ping 监测站点，返回 (全部连通?, 未连通站点列表, 详情文本)"""
         failed = []
         details = []
-        for host in PING_HOSTS:
+        for host in (self.net.get('ping_hosts') or PING_HOSTS):
             ok, text = self.ping_host(host)
             details.append(text)
             if not ok:
                 failed.append(host)
         return (len(failed) == 0), failed, "；".join(details)
 
-    @staticmethod
-    def ping_host(host):
-        """用系统 ping 命令检测单个站点，返回 (是否连通, 说明文本)"""
+    def ping_host(self, host):
+        """用系统 ping 命令检测单个站点（参数取自 self.net），返回 (是否连通, 说明文本)"""
+        count = int(self.net.get('ping_count', PING_COUNT))
+        wait_ms = int(self.net.get('ping_timeout_ms', PING_TIMEOUT_MS))
+        total = int(self.net.get('ping_total_timeout', PING_TOTAL_TIMEOUT))
         if IS_WINDOWS:
-            cmd = ['ping', '-n', str(PING_COUNT), '-w', str(PING_TIMEOUT_MS), host]
+            cmd = ['ping', '-n', str(count), '-w', str(wait_ms), host]
         else:
-            cmd = ['ping', '-c', str(PING_COUNT), '-W', str(max(1, PING_TIMEOUT_MS // 1000)), host]
+            cmd = ['ping', '-c', str(count), '-W', str(max(1, wait_ms // 1000)), host]
         try:
             proc = subprocess.run(
                 cmd,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
-                timeout=PING_TOTAL_TIMEOUT,
+                timeout=total,
                 creationflags=PING_CREATION_FLAGS,
             )
             raw = proc.stdout or b''
@@ -900,6 +1065,8 @@ class LoginGUI:
             self._wndproc_ref = None
 
     def run(self):
+        # 首次运行时生成示例配置，方便手工编辑
+        self.write_example_config()
         # 启动时先按配置周期清理一次日志，再开始周期任务
         self.startup_log_cleanup()
         self.schedule_log_cleanup()

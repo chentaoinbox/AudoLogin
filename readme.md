@@ -68,11 +68,26 @@ python AutoLoginGUI.py
 
 ### 自动登录逻辑（ping 检测）
 
-- 程序会 ping `www.baidu.com`、`cn.bing.com`、`www.bilibili.com`、`www.apple.com`
+- 默认 ping `www.baidu.com`、`cn.bing.com`、`www.bilibili.com`、`www.apple.com`
 - **任一站点 ping 不通** → 立即执行认证；**全部通畅** → 跳过，不登录
-- 检测**每分钟执行一次**：只要网络不通，就会在每分钟整点自动再试一次登录，直到网络恢复
+- 检测间隔默认 **60 秒**：只要网络不通，就会每隔一个间隔自动再试一次登录，直到网络恢复
 - 原来的“按固定间隔定时登录”逻辑已移除，登录完全由网络状态驱动
 - 取消勾选“自动检测”后只在手动点“登 录”时认证
+
+#### ping 参数全部可配置
+
+界面上点 **“配置...”** 按钮即可修改，保存后立即生效并写入 `config/config.json`：
+
+| 配置项 | 界面标签 | 默认值 | 范围 | 说明 |
+|---|---|---|---|---|
+| `ping_hosts` | 监测站点 | 上面四个站点 | — | 每行一个，任意不通即登录 |
+| `ping_count` | 每个站点 ping 次数 | 1 | 1–10 | 对应 `ping -n N` |
+| `ping_timeout_ms` | 单次 ping 超时（毫秒） | 1000 | 100–10000 | 对应 `ping -w N` |
+| `ping_total_timeout` | 单站点总超时（秒） | 5 | 1–60 | 整条 ping 命令的兜底超时 |
+| `check_interval` | 检测间隔（秒） | 60 | ≥5 | 每多少秒检测一次 |
+
+- 也可以直接编辑 `config/config.json`（或在“配置...”窗口保存后参考自动生成的 `config/config.example.json`，里面有每项的中文说明），然后点主界面的“重载配置”或重启程序
+- 非法值会被自动纠正到允许范围，站点列表支持逗号、分号、空格或换行分隔
 
 ### 日志清理（每日 / 每周，可配置）
 
@@ -126,9 +141,14 @@ print(success, message)
 - username：用户名
 - password：Base64 编码后的密码（仅编码，不是强加密）
 - remember：是否记住密码
-- auto_check：是否启用“自动检测（ping 不通每分钟自动登录）”
+- auto_check：是否启用自动检测（false 则只在手动点击时登录）
 - log_clean_cycle：日志清理周期（day 每日 / week 每周）
 - log_clean_last：上次清理日志的时间（程序自动维护）
+- ping_hosts：监测站点列表（数组）
+- ping_count：每个站点 ping 次数（1-10）
+- ping_timeout_ms：单次 ping 超时毫秒数（100-10000）
+- ping_total_timeout：单个站点整体超时秒数（1-60）
+- check_interval：检测间隔秒数（≥5）
 
 示例：
 
@@ -139,13 +159,18 @@ print(success, message)
 	"remember": false,
 	"auto_check": true,
 	"log_clean_cycle": "day",
-	"log_clean_last": "2026-01-01T00:00:00"
+	"log_clean_last": "2026-01-01T00:00:00",
+	"ping_hosts": ["www.baidu.com", "cn.bing.com", "www.bilibili.com", "www.apple.com"],
+	"ping_count": 1,
+	"ping_timeout_ms": 1000,
+	"ping_total_timeout": 5,
+	"check_interval": 60
 }
 ```
 
 ## 日志与运行行为
 
-- GUI 启动后约 0.3 秒执行一次 ping 检测，之后每隔 60 秒检测一次
+- GUI 启动后约 0.3 秒执行一次 ping 检测，之后按 `check_interval`（默认 60 秒）循环检测
 - 日志默认写入 log/auth.log
 - GUI 状态栏会显示认证中、成功、失败
 - 认证核心文件日志记录 DEBUG，控制台默认仅显示 WARNING 及以上
