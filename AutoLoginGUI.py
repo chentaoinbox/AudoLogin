@@ -31,7 +31,7 @@ WINDOW_TITLE = "上海大学校园网自动登录"
 SW_RESTORE = 9
 
 # 内部版本号（显示在程序标题下方）
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.3.1"
 VERSION_INFO_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'version_info.txt')
 
 # 网络检测默认参数（可在界面“配置…”或 config/config.json 中覆盖）
@@ -229,6 +229,66 @@ class LoginGUI:
 
     # ---------------- 系统托盘 ----------------
 
+    def _outer_rect(self, win):
+        """返回窗口外框（含标题栏/边框）的 (left, top, width, height)；失败时返回 None"""
+        try:
+            import ctypes
+            from ctypes import wintypes
+            user32 = ctypes.WinDLL('user32', use_last_error=True)
+            user32.GetAncestor.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+            user32.GetAncestor.restype = ctypes.c_void_p
+            hwnd = user32.GetAncestor(ctypes.c_void_p(int(win.winfo_id())), 2)  # GA_ROOT
+            if not hwnd:
+                return None
+            rect = wintypes.RECT()
+            if not user32.GetWindowRect(ctypes.c_void_p(hwnd), ctypes.byref(rect)):
+                return None
+            w = rect.right - rect.left
+            h = rect.bottom - rect.top
+            if w <= 0 or h <= 0:
+                return None
+            return rect.left, rect.top, w, h
+        except Exception:
+            return None
+
+    def center_on_screen(self, win=None, width=None, height=None):
+        """把窗口按屏幕尺寸的相对位置居中：偏移 = (屏幕尺寸 - 窗口外框尺寸) / 2
+
+        先用 Win32 的 GetWindowRect 量出整窗（含标题栏/边框）尺寸与客户区差值，
+        再调用 `wm geometry` 把窗口摆到 (屏幕 - 整窗) / 2 的位置。
+        """
+        win = win or self.root
+        try:
+            win.update_idletasks()
+            sw = win.winfo_screenwidth()
+            sh = win.winfo_screenheight()
+            cw = min(int(width or win.winfo_width() or win.winfo_reqwidth()), sw)
+            ch = min(int(height or win.winfo_height() or win.winfo_reqheight()), sh)
+            rect = self._outer_rect(win)
+            if rect:
+                left, top, ow, oh = rect
+                # wm geometry 的 +x+y 直接作用于整窗左上角，无需额外加边框偏移
+                x = max(0, (sw - ow) // 2)
+                y = max(0, (sh - oh) // 2)
+                win.geometry(f"{cw}x{ch}+{x}+{y}")
+                return x, y
+            # 取不到外框（非 Windows 等）：按客户区居中
+            x = max(0, (sw - cw) // 2)
+            y = max(0, (sh - ch) // 2)
+            win.geometry(f"{cw}x{ch}+{x}+{y}")
+            return x, y
+        except tk.TclError:
+            return None
+
+    def center_window(self, win=None):
+        """窗口居中：先按请求尺寸居中，等布局稳定后再校正一次（避免尺寸变化后偏位）"""
+        win = win or self.root
+        self.center_on_screen(win)
+        try:
+            win.after(50, lambda: self.center_on_screen(win))
+        except tk.TclError:
+            pass
+
     def _tray_image(self):
         """加载托盘小图标：优先使用 image/logo.png，缺失时用 Pillow 生成一个简单图标"""
         candidates = [
@@ -391,6 +451,7 @@ class LoginGUI:
         try:
             self.root.deiconify()
             self.root.state('normal')
+            self.center_window(self.root)
             self.root.lift()
             self.root.attributes('-topmost', True)
             self.root.after(200, lambda: self.root.attributes('-topmost', False))
@@ -590,6 +651,7 @@ class LoginGUI:
         win.resizable(False, False)
         win.transient(self.root)
         win.grab_set()
+        self.center_window(win)
 
         frame = ttk.Frame(win, style='TFrame')
         frame.pack(padx=18, pady=14, fill='both')
@@ -1067,6 +1129,8 @@ class LoginGUI:
     def run(self):
         # 首次运行时生成示例配置，方便手工编辑
         self.write_example_config()
+        # 主窗口按屏幕相对位置居中显示
+        self.center_window(self.root)
         # 启动时先按配置周期清理一次日志，再开始周期任务
         self.startup_log_cleanup()
         self.schedule_log_cleanup()
