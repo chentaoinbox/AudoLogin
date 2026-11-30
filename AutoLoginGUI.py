@@ -10,10 +10,28 @@ import time
 import AutoLogin
 from AutoLogin import AutoLogin  # 请确保 AutoLogin 类在 AutoLogin.py 中
 
+# 系统托盘只在 Windows 下启用，其他平台自动降级为普通最小化
+IS_WINDOWS = sys.platform == 'win32'
+
+try:
+    import pystray
+    from PIL import Image, ImageDraw
+    TRAY_AVAILABLE = True
+except Exception:
+    pystray = None
+    Image = None
+    ImageDraw = None
+    TRAY_AVAILABLE = False
+
+MUTEX_NAME = r"Local\AutoLoginGUI_SingleInstance_Mutex"
+WINDOW_TITLE = "上海大学校园网自动登录"
+SW_RESTORE = 9
+
+
 class LoginGUI:
     def __init__(self):
         self.root = tk.Tk()
-        self.root.title("上海大学校园网自动登录")
+        self.root.title(WINDOW_TITLE)
         self.root.geometry("500x420")
         self.root.configure(bg='white')
         self.root.resizable(False, False)
@@ -39,9 +57,24 @@ class LoginGUI:
         self.last_auto_run_minute = None
         self.auth = None
 
+        # 系统托盘相关状态
+        self.tray_icon = None
+        self.tray_ready = False
+        self.tray_failed = False
+        self.tray_thread = None
+        self.session_end = False     # 真正退出程序（而非隐藏到托盘）
+        self.min_icon = None
+        self.icon = None
+        self.hwnd = None
+
         if os.path.exists(icon_path):
             self.icon = tk.PhotoImage(file=icon_path)
             self.root.iconphoto(True, self.icon)
+            try:
+                self.min_icon = self.icon.subsample(2, 2)
+                self.root.iconphoto(True, self.min_icon)
+            except Exception:
+                self.min_icon = None
 
         # 样式：白色背景，深色文字
         self.style = ttk.Style()
@@ -116,8 +149,192 @@ class LoginGUI:
         self.load_config()
         self._update_auth_instance()
 
-        # 窗口关闭事件
+        # 窗口关闭事件：Windows 下隐藏到托盘，其他平台直接退出
         self.root.protocol("WM_DELETE_WINDOW", self.on_closing)
+
+        # 创建系统托盘图标（仅 Windows 且 pystray 可用时）
+        if IS_WINDOWS and TRAY_AVAILABLE:
+            self.setup_tray()
+        self._bind_window_events()
+
+    # ---------------- 系统托盘 ----------------
+
+    def _tray_image(self):
+        """加载托盘小图标：优先使用 image/logo.png，缺失时用 Pillow 生成一个简单图标"""
+        candidates = [
+            os.path.join(self.resource_path, "image", "logo.png"),
+            os.path.join(self.resource_path, "image", "logo.ico"),
+        ]
+        for path in candidates:
+            if os.path.exists(path):
+                try:
+                    return Image.open(path).convert("RGBA")
+                except Exception:
+                    continue
+        # 兜底：蓝底白色向上箭头（表示“上线”）
+        img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(img)
+        draw.rounded_rectangle((2, 2, 61, 61), radius=14, fill=(43, 87, 154, 255))
+        draw.polygon([(32, 12), (52, 36), (12, 36)], fill=(255, 255, 255, 255))
+        draw.rectangle((24, 36, 40, 52), fill=(255, 255, 255, 255))
+        return img
+
+    def _in_main(self, func, *args):
+        """托盘线程调用：把界面操作转交主线程执行"""
+        try:
+            self.root.after(0, lambda: func(*args))
+        except Exception:
+            pass
+
+    def _ui_update(self, func, *args, **kwargs):
+        """线程安全的界面更新：主线程直接执行，工作线程交给主线程调度"""
+        if threading.current_thread() is threading.main_thread():
+            try:
+                func(*args, **kwargs)
+            except tk.TclError:
+                pass
+            return
+        try:
+            self.root.after(0, lambda: func(*args, **kwargs))
+        except Exception:
+            pass
+
+    def setup_tray(self):
+        try:
+            menu = pystray.Menu(
+                pystray.MenuItem("显示主界面", self._tray_show, default=True),
+                pystray.MenuItem("立即登录", self._tray_login),
+                pystray.Menu.SEPARATOR,
+                pystray.MenuItem("退出", self._tray_exit),
+            )
+            self.tray_icon = pystray.Icon(
+                "AutoLogin",
+                self._tray_image(),
+                WINDOW_TITLE,
+                menu,
+            )
+        except Exception as e:
+            self.tray_icon = None
+            self.tray_failed = True
+            self.update_status(f"系统托盘初始化失败，最小化将保留任务栏按钮: {e}", False)
+            return
+        self._start_tray_thread()
+
+    def _start_tray_thread(self):
+        self.tray_thread = threading.Thread(target=self._run_tray, name="tray", daemon=True)
+        self.tray_thread.start()
+
+    def _run_tray(self):
+        try:
+            self.tray_icon.run(setup=self._on_tray_ready)
+        except Exception as e:
+            # 托盘启动失败不影响主程序，降级为普通最小化（保留任务栏按钮）
+            self.tray_ready = False
+            self.tray_failed = True
+            self._ui_update(self.update_status, f"托盘图标启动失败，最小化将保留任务栏按钮: {e}", False)
+
+    def _on_tray_ready(self, icon):
+        self.tray_ready = True
+        self.tray_failed = False
+        try:
+            icon.visible = True
+        except Exception:
+            pass
+        if not self.is_window_visible():
+            # 启动时窗口未正常显示（例如被以最小化参数拉起），直接收起为托盘图标
+            self._in_main(self._hide_to_tray_silent)
+
+    def _tray_show(self, icon=None, item=None):
+        self._in_main(self.restore_window)
+
+    def _tray_login(self, icon=None, item=None):
+        self._in_main(self.start_login)
+
+    def _tray_exit(self, icon=None, item=None):
+        self._in_main(self.quit_app)
+
+    def is_window_visible(self):
+        try:
+            return self.root.winfo_ismapped() == 1 and self.root.state() != 'withdrawn'
+        except Exception:
+            return False
+
+    def _bind_window_events(self):
+        """监听最小化事件（点最小化按钮、Alt+Tab 或右键“最小化”都会触发）"""
+        if not (IS_WINDOWS and TRAY_AVAILABLE):
+            return
+        self.root.bind('<Unmap>', self._on_unmap)
+
+    def _on_unmap(self, event=None):
+        if event is not None and event.widget is not self.root:
+            return
+        self.root.after(120, self._check_minimized)
+
+    def _check_minimized(self):
+        if self.session_end:
+            return
+        # 托盘图标不可用时不做隐藏，避免最小化后找不到程序
+        if not self.tray_ready:
+            return
+        try:
+            state = self.root.state()
+        except tk.TclError:
+            return
+        if state == 'iconic':
+            self.hide_to_tray()
+
+    def _flash_taskbar(self):
+        if not IS_WINDOWS:
+            return
+        try:
+            import ctypes
+            hwnd = self._get_hwnd()
+            if hwnd:
+                ctypes.windll.user32.FlashWindow(ctypes.c_void_p(hwnd), True)
+        except Exception:
+            pass
+
+    def hide_to_tray(self):
+        """隐藏窗口（withdraw 后任务栏按钮一并消失），只在右下角系统托盘保留小图标"""
+        if self.session_end:
+            return
+        try:
+            self.root.withdraw()
+        except tk.TclError:
+            pass
+
+    def _hide_to_tray_silent(self):
+        self.hide_to_tray()
+
+    def restore_window(self):
+        """从托盘恢复主窗口"""
+        if self.session_end:
+            return
+        try:
+            self.root.deiconify()
+            self.root.state('normal')
+            self.root.lift()
+            self.root.attributes('-topmost', True)
+            self.root.after(200, lambda: self.root.attributes('-topmost', False))
+            self.root.focus_force()
+        except tk.TclError:
+            pass
+
+    def _get_hwnd(self):
+        """获取 tk 主窗口句柄"""
+        if self.hwnd:
+            return self.hwnd
+        try:
+            import ctypes
+            user32 = ctypes.windll.user32
+            user32.GetParent.restype = ctypes.c_void_p
+            hwnd = user32.GetParent(self.root.winfo_id())
+            if not hwnd:
+                hwnd = self.root.winfo_id()
+            self.hwnd = hwnd
+            return hwnd
+        except Exception:
+            return None
 
     def ensure_dirs(self):
         for d in [self.config_dir, self.log_dir]:
@@ -271,11 +488,42 @@ class LoginGUI:
         self.start_login()
 
     def on_closing(self):
-        self.disable_schedule()
-        self.save_config()
-        self.root.destroy()
+        self.destroy_app()
+
+    def quit_app(self):
+        """真正退出：保存配置、停止托盘图标并销毁窗口"""
+        if self.session_end:
+            return
+        self.destroy_app()
+
+    def destroy_app(self):
+        """退出程序（点击关闭按钮、托盘菜单“退出”或单实例转发都走这里）"""
+        if self.session_end:
+            return
+        self.session_end = True
+        try:
+            self.disable_schedule()
+            self.save_config()
+        except Exception:
+            pass
+        self.stop_tray()
+        try:
+            self.root.destroy()
+        except tk.TclError:
+            pass
+
+    def stop_tray(self):
+        icon = self.tray_icon
+        self.tray_ready = False
+        if icon is not None:
+            try:
+                icon.stop()
+            except Exception:
+                pass
 
     def start_login(self):
+        if self.session_end:
+            return
         if self.is_logging_in:
             self.update_status("登录任务正在执行中，请稍后重试", False)
             if self.schedule_enabled:
@@ -300,7 +548,7 @@ class LoginGUI:
                 self.update_status(f"认证成功：{message}", True)
                 self.save_config()
                 self._update_auth_instance()
-                self.root.after(0, lambda: self.login_btn.config(state=tk.NORMAL))
+                self._ui_update(self.login_btn.config, state=tk.NORMAL)
             else:
                 # 检查是否为指定的错误信息
                 if "WEB认证设备未注册" in message and "请确认SAM+/portal/设备上的参数配置是否一致" in message:
@@ -318,14 +566,14 @@ class LoginGUI:
                     except Exception as e:
                         self.update_status(f"重试时发生异常：{str(e)}", False)
                     finally:
-                        self.root.after(0, lambda: self.login_btn.config(state=tk.NORMAL))
+                        self._ui_update(self.login_btn.config, state=tk.NORMAL)
                 else:
                     # 其他错误不重试
                     self.update_status(f"认证失败：{message}", False)
-                    self.root.after(0, lambda: self.login_btn.config(state=tk.NORMAL))
+                    self._ui_update(self.login_btn.config, state=tk.NORMAL)
         except Exception as e:
             self.update_status(f"发生异常：{str(e)}", False)
-            self.root.after(0, lambda: self.login_btn.config(state=tk.NORMAL))
+            self._ui_update(self.login_btn.config, state=tk.NORMAL)
         finally:
             self.is_logging_in = False
 
@@ -338,12 +586,133 @@ class LoginGUI:
                 self.status_label.configure(foreground='red')
             else:
                 self.status_label.configure(foreground='blue')
-        self.root.after(0, _update)
+        self._ui_update(_update)
 
     def run(self):
+        if IS_WINDOWS and self.tray_failed:
+            self.update_status("本次启动时系统托盘不可用，最小化将保留任务栏按钮", False)
         self.do_login()
         self.root.mainloop()
 
+
+# ---------------- Windows 专属：右下角小图标 / 后台常驻 / 单实例 ----------------
+
+class SingleInstanceGuard:
+    """Windows 命名互斥量：保证只运行一个实例，托盘区不会出现重复小图标
+
+    已有实例在运行时，先唤醒该实例的主窗口，再让本次启动直接退出。
+    """
+
+    def __init__(self, name=MUTEX_NAME):
+        self.name = name
+        self.handle = None
+
+    def acquire(self):
+        if not IS_WINDOWS:
+            return True
+        try:
+            import ctypes
+            from ctypes import wintypes
+            kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+            kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+            kernel32.CreateMutexW.restype = wintypes.HANDLE
+            kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+            kernel32.WaitForSingleObject.restype = wintypes.DWORD
+            kernel32.ReleaseMutex.argtypes = [wintypes.HANDLE]
+            handle = kernel32.CreateMutexW(None, False, self.name)
+            if not handle:
+                return True
+            wait_result = kernel32.WaitForSingleObject(handle, 0)
+            if wait_result == 0x00000102:  # WAIT_TIMEOUT：已有实例持有互斥量
+                self._activate_existing_instance()
+                try:
+                    kernel32.CloseHandle(handle)
+                except Exception:
+                    pass
+                return False
+            self.handle = handle
+            return True
+        except Exception:
+            return True
+
+    def release(self):
+        if self.handle is None:
+            return
+        try:
+            import ctypes
+            kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+            kernel32.ReleaseMutex(self.handle)
+            kernel32.CloseHandle(self.handle)
+        except Exception:
+            pass
+        self.handle = None
+
+    @staticmethod
+    def _activate_existing_instance():
+        """找到已运行实例的窗口并还原到前台"""
+        try:
+            import ctypes
+            from ctypes import wintypes
+            user32 = ctypes.WinDLL('user32', use_last_error=True)
+            EnumWindowsProc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+            targets = []
+
+            def _enum(hwnd, _lparam):
+                try:
+                    buf = ctypes.create_unicode_buffer(256)
+                    user32.GetWindowTextW(hwnd, buf, 256)
+                    if buf.value == WINDOW_TITLE:
+                        targets.append(hwnd)
+                except Exception:
+                    pass
+                return True
+
+            user32.EnumWindows(EnumWindowsProc(_enum), 0)
+            for hwnd in targets:
+                user32.ShowWindow(hwnd, SW_RESTORE)
+                user32.SetForegroundWindow(hwnd)
+        except Exception:
+            pass
+
+
+def _log_frozen_error(text):
+    """打包为无控制台 exe 后出错时，把堆栈写到程序目录下的 error.log 方便排查"""
+    try:
+        log_path = os.path.join(os.path.dirname(sys.executable), 'error.log')
+        with open(log_path, 'a', encoding='utf-8') as f:
+            f.write(f"\n[{datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}]\n{text}\n")
+    except Exception:
+        pass
+
+
+def main():
+    guard = SingleInstanceGuard()
+    if not guard.acquire():
+        # 已有实例在运行：唤醒它后直接退出，托盘区不会出现第二个小图标
+        return
+    # 让 exe 拥有独立的 AppUserModelID，任务栏/开始菜单的图标与固定项不与其他程序混淆
+    if IS_WINDOWS:
+        try:
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("AutoLogin.SHUCampusGUI")
+        except Exception:
+            pass
+    try:
+        app = LoginGUI()
+        app.run()
+    finally:
+        guard.release()
+
+
 if __name__ == "__main__":
-    app = LoginGUI()
-    app.run()
+    try:
+        main()
+    except SystemExit:
+        raise
+    except BaseException:
+        import traceback
+        err = traceback.format_exc()
+        if getattr(sys, 'frozen', False):
+            _log_frozen_error(err)
+        raise
+

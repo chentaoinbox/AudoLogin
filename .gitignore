@@ -1,5 +1,5 @@
 __pycache__/
-config/config.json
+config/
 log/
 *config/
 *.log
@@ -13,11 +13,12 @@ log/
 *.egg-info/
 dist/
 build/
+exe/
 *.egg
 .DS_Store
 .idea/
 .vscode/
 *.swp
 *.swo
-*.spec
 *.bak
+error.log
