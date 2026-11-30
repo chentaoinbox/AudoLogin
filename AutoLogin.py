@@ -25,6 +25,8 @@ class AutoLogin:
         # 配置日志
         self.logger = logging.getLogger('AutoLogin')
         self.logger.setLevel(logging.DEBUG)
+        # 无论 logger 是否已有处理器，都按本次传入的路径准备文件处理器（清理日志/重建实例后不会丢日志）
+        file_handler = self._get_file_handler(log_file)
         if not self.logger.handlers:
             # 控制台处理器：只显示 WARNING 及以上
             console = logging.StreamHandler()
@@ -33,17 +35,34 @@ class AutoLogin:
             self.logger.addHandler(console)
 
             # 文件处理器：记录所有级别
-            if log_file:
-                # 确保日志目录存在
-                log_dir = os.path.dirname(log_file)
-                if log_dir and not os.path.exists(log_dir):
-                    os.makedirs(log_dir)
-                file_handler = logging.FileHandler(log_file, encoding='utf-8')
-                file_handler.setLevel(logging.DEBUG)
-                file_handler.setFormatter(logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s'))
+            if file_handler:
                 self.logger.addHandler(file_handler)
+        elif file_handler and file_handler not in self.logger.handlers:
+            # 已有控制台处理器但没有文件处理器：补上文件日志
+            self.logger.addHandler(file_handler)
 
         self._init_headers()
+
+    @staticmethod
+    def _get_file_handler(log_file):
+        """创建写文件的日志处理器；已存在同一路径的处理器时直接复用，避免重复写行"""
+        if not log_file:
+            return None
+        logger = logging.getLogger('AutoLogin')
+        abs_path = os.path.abspath(log_file)
+        for handler in logger.handlers:
+            if isinstance(handler, logging.FileHandler) and os.path.abspath(handler.baseFilename) == abs_path:
+                return handler
+        try:
+            log_dir = os.path.dirname(abs_path)
+            if log_dir and not os.path.exists(log_dir):
+                os.makedirs(log_dir)
+            file_handler = logging.FileHandler(abs_path, encoding='utf-8')
+        except Exception:
+            return None
+        file_handler.setLevel(logging.DEBUG)
+        file_handler.setFormatter(logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s'))
+        return file_handler
 
     def _init_headers(self):
         self.session.headers.update({

@@ -43,6 +43,8 @@ TK_DLL = _first_existing([
 
 datas = [
     (os.path.join(ROOT, 'image'), 'image'),
+    # 版本信息文件随程序打包，供界面显示内部版本号
+    (os.path.join(ROOT, 'version_info.txt'), '.'),
 ]
 binaries = []
 if TCL_LIB:
